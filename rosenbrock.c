@@ -3,29 +3,29 @@
   f(x1,x2)=(1-x1)**2+100.*(x2-x1**2)**2
 
   The gradient of the Rosenbrock function is:
-  dx1f(x1,x2)= -2(x1-1)-400x1*(x2-x1**2)
-  dx2f(x1,x2)= 200(x2-x1**2)
+  dx1(x1,x2)= -2(x1-1)-400x1*(x2-x1**2)
+  dx2(x1,x2)= 200(x2-x1**2)
 
   The Hessian operator of the Rosenbrok function is
-  dx1x1f(x1,x2)=-2-400(x2-x1**2)+800x1**2
-  dx1x2f(x1,x2)=-400x1
-  dx2x2f(x1,x2)=200
+  dx1x1(x1,x2)=-2-400(x2-x1**2)+800x1**2
+  dx1x2(x1,x2)=-400x1
+  dx2x2(x1,x2)=200
 */
-void rosenbrock_init(int n, float *x)
+void rosenbrock_init(int n, double *x)
 {
   (void)n;
-  x[0] = 1.5;
-  x[1] = 1.5;
+  x[0] = -1.2;
+  x[1] = 1.0;
 }
 
-float rosenbrock_fg(const float *x, float *g)
+double rosenbrock_fg(const double *x, double *g)
 {
   /*
     The routine Rosenbrock returns  f(x1,x2) in fcost,
-    (dx1f(x1,x2),dx2f(x1,x2)) in g for input parameter (x1,x2) in x
+    (dx1(x1,x2),dx2(x1,x2)) in g for input parameter (x1,x2) in x
   */
-  float fcost;
-  float tmp1, tmp2;
+  double fcost;
+  double tmp1, tmp2;
 
   tmp1=1.-x[0];
   tmp2=x[1]-x[0]*x[0];
@@ -37,7 +37,7 @@ float rosenbrock_fg(const float *x, float *g)
   return fcost;
 }
 
-void rosenbrock_Hv(const float *x, const float *v, float *Hv)
+void rosenbrock_Hv(const double *x, const double *v, double *Hv)
 {
   /*
     The routine Rosenbrock_Hess returns Hessian-vector product H(x)d in output Hv

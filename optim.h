@@ -16,8 +16,14 @@ enum {
   OPTIM_STATUS_LINE_SEARCH_FAILED = 3
 };
 
-typedef float (*optim_fg)(const float *x, float *g);
-typedef void (*optim_Hv)(const float *x, const float *v, float *Hv);
+typedef double (*optim_fg)(const double *x, double *g);
+typedef void (*optim_Hv)(const double *x, const double *v, double *Hv);
+
+/* breakpoint of the piecewise-quadratic Cauchy path x(t) = P(x-t*g) */
+typedef struct {
+  double time;
+  int index;
+} optim_breakpoint;
 
 typedef struct {
   int n;
@@ -27,44 +33,55 @@ typedef struct {
   int npair;
   int ncg;
   int verb;
-  int bound;
 
   int iter;
   int ils;
   int igrad;
   int kpair;
+  int rank;
   int status;
   int ls_fail;
 
-  float tol;
-  float c1;
-  float c2;
-  float alpha;
-  float alpha0;
-  float f0;
-  float fk;
-  float g0_norm;
-  float gk_norm;
+  double gtol;
+  double ftol;
+  double c1;
+  double c2;
+  double alpha;
+  double alpha0;
+  double theta;
+  double f0;
+  double fk;
+  double gk_norm;
+  double pg_norm;
 
-  float *x;
-  float *g;
-  float *d;
-  float *xmin;
-  float *xmax;
-  float *g_prev;
-  float *trial_x;
-  float *trial_g;
-  float *q;
-  float *rho;
-  float *alp;
-  float **sk;
-  float **yk;
+  double *x;
+  double *g;
+  double *d;
+  double *xmin;
+  double *xmax;
+  double *x_prev;
+  double *g_prev;
+  double *trial_x;
+  double *trial_g;
+  double *q;
+  double *z;
+  double *bz;
+  double *step;
+  double *cg_r;
+  double *cg_p;
+  double *cg_bp;
+  double **sk;
+  double **yk;
+  double **u;
+  double *ud;
+  double *uz;
+  unsigned char *free_var;
+  optim_breakpoint *breaks;
 } optim_t;
 
-float l2norm(int n, const float *a);
-float dotprod(int n, const float *a, const float *b);
-void flipsign(int n, const float *a, float *b);
-bool lbfgs_pair_is_usable(int n, const float *s, const float *y);
+double l2norm(int n, const double *a);
+double dotprod(int n, const double *a, const double *b);
+void flipsign(int n, const double *a, double *b);
 
 void optim_config_defaults(optim_t *opt);
 bool optim_init(optim_t *opt, int n);
@@ -72,12 +89,8 @@ void optim_free(optim_t *opt);
 int optim_run(optim_t *opt, optim_fg fg, optim_Hv Hv);
 const char *optim_method_name(int method);
 
-void lbfgs_save(int n, const float *x, const float *grad, float **sk, float **yk, optim_t *opt);
-void lbfgs_update(int n, const float *x, const float *grad, float **sk, float **yk, optim_t *opt);
-void lbfgs_descent(int n, const float *grad, float *r, float **sk, float **yk, optim_t *opt);
-
-void boundx(float *x, int n, const float *xmin, const float *xmax);
-void line_search(int n, float *x, float *g, float *d, optim_fg fg, optim_t *opt);
-void cg_solve(int n, const float *x, const float *g, float *d, optim_Hv Hv, optim_t *opt);
+void boundx(double *x, int n, const double *xmin, const double *xmax);
+void line_search(int n, double *x, double *g, double *d, optim_fg fg, optim_t *opt);
+void cg_solve(int n, const double *x, const double *g, double *d, optim_Hv Hv, optim_t *opt);
 
 #endif

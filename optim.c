@@ -1,25 +1,77 @@
-/* interface to implement l-BFGS and Newton-CG for nonlinear optimization */
+/* interface to implement l-BFGS-B and Newton-CG for nonlinear optimization */
 #include "optim.h"
+
+static double bound_value(const optim_t *opt, int i, double value)
+{
+  return fmax(opt->xmin[i], fmin(opt->xmax[i], value));
+}
+
+static void project_direction(int n, const double *x, const double *xmin,
+                              const double *xmax, double *d)
+{
+  int i;
+
+  for (i = 0; i < n; ++i) {
+    if (d[i] > 0.0 && x[i] >= xmax[i]) {
+      d[i] = 0.0;
+    }
+    if (d[i] < 0.0 && x[i] <= xmin[i]) {
+      d[i] = 0.0;
+    }
+  }
+}
+
+static double projected_norm(const optim_t *opt)
+{
+  int i;
+  double gi, norm = 0.0;
+
+  for (i = 0; i < opt->n; ++i) {
+    gi = opt->g[i];
+    if (gi < 0.0) {
+      gi = MAX(gi, opt->x[i] - opt->xmax[i]);
+    } else {
+      gi = MIN(gi, opt->x[i] - opt->xmin[i]);
+    }
+    norm = MAX(norm, fabs(gi));
+  }
+  return norm;
+}
 
 static bool optim_allocate_workspace(optim_t *opt)
 {
-  opt->x = alloc1float(opt->n);
-  opt->g = alloc1float(opt->n);
-  opt->d = alloc1float(opt->n);
-  opt->xmin = alloc1float(opt->n);
-  opt->xmax = alloc1float(opt->n);
-  opt->g_prev = alloc1float(opt->n);
-  opt->trial_x = alloc1float(opt->n);
-  opt->trial_g = alloc1float(opt->n);
-  opt->q = alloc1float(opt->n);
-  opt->rho = alloc1float(opt->npair);
-  opt->alp = alloc1float(opt->npair);
-  opt->sk = alloc2float(opt->n, opt->npair);
-  opt->yk = alloc2float(opt->n, opt->npair);
+  int n = opt->n;
+  int m = opt->npair;
 
-  return opt->x && opt->g && opt->d && opt->xmin && opt->xmax && opt->g_prev &&
-         opt->trial_x && opt->trial_g && opt->q && opt->rho && opt->alp &&
-         opt->sk && opt->yk;
+  opt->x = alloc1double(n);
+  opt->g = alloc1double(n);
+  opt->d = alloc1double(n);
+  opt->xmin = alloc1double(n);
+  opt->xmax = alloc1double(n);
+  opt->x_prev = alloc1double(n);
+  opt->g_prev = alloc1double(n);
+  opt->trial_x = alloc1double(n);
+  opt->trial_g = alloc1double(n);
+  opt->q = alloc1double(n);
+  opt->z = alloc1double(n);
+  opt->bz = alloc1double(n);
+  opt->step = alloc1double(n);
+  opt->cg_r = alloc1double(n);
+  opt->cg_p = alloc1double(n);
+  opt->cg_bp = alloc1double(n);
+  opt->sk = alloc2double(n, m);
+  opt->yk = alloc2double(n, m);
+  opt->u = alloc2double(n, 2 * m);
+  opt->ud = alloc1double(2 * m);
+  opt->uz = alloc1double(2 * m);
+  opt->free_var = (unsigned char *)alloc1(n, sizeof(unsigned char));
+  opt->breaks = (optim_breakpoint *)alloc1(n, sizeof(optim_breakpoint));
+
+  return opt->x && opt->g && opt->d && opt->xmin && opt->xmax && opt->x_prev &&
+         opt->g_prev && opt->trial_x && opt->trial_g && opt->q && opt->z &&
+         opt->bz && opt->step && opt->cg_r && opt->cg_p && opt->cg_bp &&
+         opt->sk && opt->yk && opt->u && opt->ud && opt->uz && opt->free_var &&
+         opt->breaks;
 }
 
 static void optim_print_header(const optim_t *opt)
@@ -31,7 +83,8 @@ static void optim_print_header(const optim_t *opt)
   printf("dimension: %d\n", opt->n);
   printf("l-BFGS memory length: %d\n", opt->npair);
   printf("maximum iterations: %d\n", opt->niter);
-  printf("gradient tolerance: %3.2e\n", opt->tol);
+  printf("gradient tolerance: %3.2e\n", opt->gtol);
+  printf("function tolerance: %3.2e\n", opt->ftol);
   printf("maximum line-search iterations: %d\n", opt->nls);
   printf("initial step length: alpha=%g\n", opt->alpha0);
 }
@@ -46,10 +99,300 @@ static void optim_log_iteration(FILE *fp, optim_t *opt)
           opt->alpha, opt->ils, opt->igrad);
 }
 
+/* B v = theta v + sum_j sign[j] (u[j]^T v) u[j], with rank <= 2*npair. */
+static void hessian_product(const optim_t *opt, const double *v, double *bv)
+{
+  int i, j;
+
+  for (i = 0; i < opt->n; ++i) {
+    bv[i] = opt->theta * v[i];
+  }
+  for (j = 0; j < opt->rank; ++j) {
+    const double *u = opt->u[j];
+    double uv = dotprod(opt->n, u, v);
+    double sign = (j % 2) ? 1.0 : -1.0;
+
+    for (i = 0; i < opt->n; ++i) {
+      bv[i] += sign * uv * u[i];
+    }
+  }
+}
+
+/* Replay the BFGS recursion to build the signed rank-one representation
+   B = theta I + sum_j sign[j] u[j] u[j]^T from the stored (s, y) pairs. */
+static bool lbfgs_build_hessian(optim_t *opt)
+{
+  int i, k, n = opt->n;
+  double *s, *y, *uneg, *upos;
+  double a, b;
+  double sbs, sy, theta;
+
+  opt->rank = 0;
+  opt->theta = 1.0;
+  if (opt->kpair <= 0) {
+    return true;
+  }
+
+  s = opt->sk[opt->kpair - 1];
+  y = opt->yk[opt->kpair - 1];
+  sy = dotprod(n, s, y);
+  if (!(sy > 0.0) || !isfinite(sy)) {
+    return false;
+  }
+  theta = dotprod(n, y, y) / sy;
+  if (!isfinite(theta) || theta <= 0.0) {
+    return false;
+  }
+  opt->theta = theta;
+
+  for (k = 0; k < opt->kpair; ++k) {
+    s = opt->sk[k];
+    y = opt->yk[k];
+    hessian_product(opt, s, opt->q);
+    sbs = dotprod(n, s, opt->q);
+    sy = dotprod(n, s, y);
+    if (!(sbs > 0.0) || !isfinite(sbs) || !(sy > 0.0)) {
+      return false;
+    }
+
+    uneg = opt->u[opt->rank];
+    upos = opt->u[opt->rank + 1];
+    a = 1.0 / sqrt(sbs);
+    b = 1.0 / sqrt(sy);
+    for (i = 0; i < n; ++i) {
+      uneg[i] = opt->q[i] * a;
+      upos[i] = y[i] * b;
+      if (!isfinite(uneg[i]) || !isfinite(upos[i])) {
+        return false;
+      }
+    }
+    opt->rank += 2;
+  }
+  return true;
+}
+
+static int compare_breakpoints(const void *pa, const void *pb)
+{
+  const optim_breakpoint *a = pa;
+  const optim_breakpoint *b = pb;
+
+  return (a->time > b->time) - (a->time < b->time);
+}
+
+/* Find the first local minimum of q(P[x-t*g]-x) along the piecewise-linear
+   projected path. The products U^T d and U^T z are carried from interval to
+   interval, so each breakpoint costs O(npair) rather than a model rebuild. */
+static bool lbfgs_cauchy_point(optim_t *opt)
+{
+  int i, j, k, next, nb = 0, n = opt->n;
+  double d2 = 0.0, gd = 0.0, dz = 0.0, t = 0.0;
+  double deriv, curv, optimum, interval;
+  double d, hit;
+
+  for (i = 0; i < n; ++i) {
+    d = -opt->g[i];
+    if ((d < 0.0 && opt->x[i] <= opt->xmin[i]) ||
+        (d > 0.0 && opt->x[i] >= opt->xmax[i])) {
+      d = 0.0;
+    }
+    opt->d[i] = d;
+    d2 += d * d;
+    gd += opt->g[i] * d;
+
+    hit = INFINITY;
+    if (d < 0.0 && isfinite(opt->xmin[i])) {
+      hit = (opt->xmin[i] - opt->x[i]) / d;
+    }
+    if (d > 0.0 && isfinite(opt->xmax[i])) {
+      hit = (opt->xmax[i] - opt->x[i]) / d;
+    }
+    if (isfinite(hit)) {
+      opt->breaks[nb].time = hit;
+      opt->breaks[nb].index = i;
+      nb += 1;
+    }
+  }
+
+  qsort(opt->breaks, nb, sizeof(optim_breakpoint), compare_breakpoints);
+  for (j = 0; j < opt->rank; ++j) {
+    opt->ud[j] = dotprod(n, opt->u[j], opt->d);
+    opt->uz[j] = 0.0;
+  }
+
+  next = 0;
+  while (d2 > 0.0) {
+    deriv = gd + opt->theta * dz;
+    curv = opt->theta * d2;
+    for (j = 0; j < opt->rank; ++j) {
+      double sign = (j % 2) ? 1.0 : -1.0;
+      deriv += sign * opt->uz[j] * opt->ud[j];
+      curv += sign * opt->ud[j] * opt->ud[j];
+    }
+    if (deriv >= 0.0) {
+      break;
+    }
+    if (!(curv > 0.0) || !isfinite(curv)) {
+      return false;
+    }
+
+    optimum = -deriv / curv;
+    interval = (next < nb) ? opt->breaks[next].time - t : INFINITY;
+    if (optimum < interval || next == nb) {
+      t += optimum;
+      break;
+    }
+
+    t += interval;
+    dz += interval * d2;
+    for (j = 0; j < opt->rank; ++j) {
+      opt->uz[j] += interval * opt->ud[j];
+    }
+
+    /* process coincident breakpoints together */
+    hit = opt->breaks[next].time;
+    do {
+      i = opt->breaks[next].index;
+      next += 1;
+      d = opt->d[i];
+      d2 -= d * d;
+      gd -= opt->g[i] * d;
+      dz -= t * d * d;
+      for (j = 0; j < opt->rank; ++j) {
+        opt->ud[j] -= opt->u[j][i] * d;
+      }
+      opt->d[i] = 0.0;
+    } while (next < nb && opt->breaks[next].time == hit);
+  }
+
+  for (i = 0; i < n; ++i) {
+    opt->trial_x[i] = bound_value(opt, i,
+                                  (opt->x[i] - t * opt->g[i]));
+  }
+  for (k = 0; k < next; ++k) {
+    i = opt->breaks[k].index;
+    opt->trial_x[i] = (opt->g[i] > 0.0) ? opt->xmin[i] : opt->xmax[i];
+  }
+  for (i = 0; i < n; ++i) {
+    opt->z[i] = opt->trial_x[i] - opt->x[i];
+    opt->free_var[i] = (opt->trial_x[i] > opt->xmin[i] &&
+                        opt->trial_x[i] < opt->xmax[i]);
+    if (!isfinite(opt->z[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* Minimize the model over the free variables by CG on
+   B_FF p = -(g + B z)_F, then truncate the step at the first bound. */
+static void lbfgs_subspace_minimize(optim_t *opt)
+{
+  int i, k, n = opt->n, limit;
+  double rr, initial_rr, curvature, alpha, new_rr, beta;
+  double target;
+
+  hessian_product(opt, opt->z, opt->bz);
+  for (i = 0; i < n; ++i) {
+    opt->cg_r[i] = opt->free_var[i] ? -opt->g[i] - opt->bz[i] : 0.0;
+    opt->cg_p[i] = opt->cg_r[i];
+    opt->step[i] = 0.0;
+  }
+
+  rr = dotprod(n, opt->cg_r, opt->cg_r);
+  initial_rr = rr;
+  limit = 2 * opt->rank + 10;
+  if (limit > n) {
+    limit = n;
+  }
+  for (k = 0; k < limit && rr > initial_rr * 1e-20 && rr > DBL_MIN; ++k) {
+    hessian_product(opt, opt->cg_p, opt->cg_bp);
+    for (i = 0; i < n; ++i) {
+      if (!opt->free_var[i]) {
+        opt->cg_bp[i] = 0.0;
+      }
+    }
+
+    curvature = dotprod(n, opt->cg_p, opt->cg_bp);
+    if (!(curvature > 0.0) || !isfinite(curvature)) {
+      break;
+    }
+    alpha = rr / curvature;
+    for (i = 0; i < n; ++i) {
+      opt->step[i] += alpha * opt->cg_p[i];
+      opt->cg_r[i] -= alpha * opt->cg_bp[i];
+    }
+
+    new_rr = dotprod(n, opt->cg_r, opt->cg_r);
+    beta = new_rr / rr;
+    for (i = 0; i < n; ++i) {
+      opt->cg_p[i] = opt->cg_r[i] + beta * opt->cg_p[i];
+    }
+    rr = new_rr;
+  }
+
+  alpha = 1.0;
+  for (i = 0; i < n; ++i) {
+    if (opt->step[i] > 0.0) {
+      alpha = fmin(alpha,
+                   (opt->xmax[i] - opt->trial_x[i]) / opt->step[i]);
+    }
+    if (opt->step[i] < 0.0) {
+      alpha = fmin(alpha,
+                   (opt->xmin[i] - opt->trial_x[i]) / opt->step[i]);
+    }
+  }
+  for (i = 0; i < n; ++i) {
+    target = bound_value(opt, i, opt->trial_x[i] + alpha * opt->step[i]);
+    opt->d[i] = target - opt->x[i];
+  }
+
+  /* roundoff or an incomplete CG solve must not destroy descent */
+  if (!(dotprod(n, opt->g, opt->d) < 0.0)) {
+    memcpy(opt->d, opt->z, n * sizeof(double));
+  }
+}
+
+/* Append the accepted curvature pair if it is sufficiently positive.
+   z and bz are free after the subspace solve, so they hold s and y here. */
+static void lbfgs_append_pair(optim_t *opt)
+{
+  int i, j, n = opt->n;
+  double *s = opt->z;
+  double *y = opt->bz;
+  double sy, yy, descent;
+
+  for (i = 0; i < n; ++i) {
+    s[i] = opt->x[i] - opt->x_prev[i];
+    y[i] = opt->g[i] - opt->g_prev[i];
+  }
+
+  sy = dotprod(n, s, y);
+  yy = dotprod(n, y, y);
+  descent = -dotprod(n, s, opt->g_prev);
+  if (!isfinite(sy) || !isfinite(yy) || !(yy > 0.0) ||
+      !(sy > DBL_EPSILON * fmax(descent, 0.0)) || !(sy > DBL_MIN)) {
+    if (opt->verb) {
+      printf("Discarding L-BFGS pair with nonpositive curvature.\n");
+    }
+    return;
+  }
+
+  if (opt->kpair == opt->npair) {
+    for (j = 0; j < opt->npair - 1; ++j) {
+      memcpy(opt->sk[j], opt->sk[j + 1], n * sizeof(double));
+      memcpy(opt->yk[j], opt->yk[j + 1], n * sizeof(double));
+    }
+    opt->kpair -= 1;
+  }
+  memcpy(opt->sk[opt->kpair], s, n * sizeof(double));
+  memcpy(opt->yk[opt->kpair], y, n * sizeof(double));
+  opt->kpair += 1;
+}
+
 static void optim_choose_direction(optim_t *opt, optim_Hv Hv)
 {
   int i;
-  float beta_num, beta_den, beta;
+  double beta_num, beta_den, beta;
 
   switch (opt->method) {
     case OPTIM_METHOD_NEWTON_CG:
@@ -65,41 +408,47 @@ static void optim_choose_direction(optim_t *opt, optim_Hv Hv)
       } else {
         beta_num = dotprod(opt->n, opt->g, opt->g);
         beta_den = dotprod(opt->n, opt->g_prev, opt->g_prev);
-        beta = (beta_den > 0.0f) ? beta_num / beta_den : 0.0f;
+        beta = (beta_den > 0.0) ? beta_num / beta_den : 0.0;
         for (i = 0; i < opt->n; ++i) {
           opt->d[i] = -opt->g[i] + beta * opt->d[i];
         }
       }
-      memcpy(opt->g_prev, opt->g, opt->n * sizeof(float));
+      memcpy(opt->g_prev, opt->g, opt->n * sizeof(double));
       break;
     case OPTIM_METHOD_LBFGS:
     default:
-      if (opt->iter == 0) {
-        flipsign(opt->n, opt->g, opt->d);
-      } else {
-        lbfgs_update(opt->n, opt->x, opt->g, opt->sk, opt->yk, opt);
-        lbfgs_descent(opt->n, opt->g, opt->d, opt->sk, opt->yk, opt);
+      memcpy(opt->x_prev, opt->x, opt->n * sizeof(double));
+      memcpy(opt->g_prev, opt->g, opt->n * sizeof(double));
+      if (!lbfgs_build_hessian(opt) || !lbfgs_cauchy_point(opt)) {
+        opt->kpair = 0;
+        if (opt->verb) {
+          printf("Restarting L-BFGS with identity Hessian.\n");
+        }
+        if (!lbfgs_build_hessian(opt) || !lbfgs_cauchy_point(opt)) {
+          flipsign(opt->n, opt->g, opt->d);
+          break;
+        }
       }
-      lbfgs_save(opt->n, opt->x, opt->g, opt->sk, opt->yk, opt);
+      lbfgs_subspace_minimize(opt);
       break;
   }
 }
 
-float l2norm(int n, const float *a)
+double l2norm(int n, const double *a)
 {
   int i;
-  float sum = 0.0f;
+  double sum = 0.0;
 
   for (i = 0; i < n; ++i) {
     sum += a[i] * a[i];
   }
-  return sqrtf(sum);
+  return sqrt(sum);
 }
 
-float dotprod(int n, const float *a, const float *b)
+double dotprod(int n, const double *a, const double *b)
 {
   int i;
-  float sum = 0.0f;
+  double sum = 0.0;
 
   for (i = 0; i < n; ++i) {
     sum += a[i] * b[i];
@@ -107,17 +456,12 @@ float dotprod(int n, const float *a, const float *b)
   return sum;
 }
 
-void flipsign(int n, const float *a, float *b)
+void flipsign(int n, const double *a, double *b)
 {
   int i;
   for (i = 0; i < n; ++i) {
     b[i] = -a[i];
   }
-}
-
-bool lbfgs_pair_is_usable(int n, const float *s, const float *y)
-{
-  return dotprod(n, s, y) > 1e-12f;
 }
 
 bool optim_init(optim_t *opt, int n)
@@ -135,8 +479,8 @@ bool optim_init(optim_t *opt, int n)
   }
 
   for (i = 0; i < opt->n; ++i) {
-    opt->xmin[i] = -FLT_MAX;
-    opt->xmax[i] = FLT_MAX;
+    opt->xmin[i] = -INFINITY;
+    opt->xmax[i] = INFINITY;
   }
 
   return true;
@@ -147,19 +491,35 @@ void optim_free(optim_t *opt)
   if (!opt) {
     return;
   }
-  free1float(opt->x);
-  free1float(opt->g);
-  free1float(opt->d);
-  free1float(opt->xmin);
-  free1float(opt->xmax);
-  free1float(opt->g_prev);
-  free1float(opt->trial_x);
-  free1float(opt->trial_g);
-  free1float(opt->q);
-  free1float(opt->rho);
-  free1float(opt->alp);
-  free2float(opt->sk);
-  free2float(opt->yk);
+  free1double(opt->x);
+  free1double(opt->g);
+  free1double(opt->d);
+  free1double(opt->xmin);
+  free1double(opt->xmax);
+  free1double(opt->x_prev);
+  free1double(opt->g_prev);
+  free1double(opt->trial_x);
+  free1double(opt->trial_g);
+  free1double(opt->q);
+  free1double(opt->z);
+  free1double(opt->bz);
+  free1double(opt->step);
+  free1double(opt->cg_r);
+  free1double(opt->cg_p);
+  free1double(opt->cg_bp);
+  if (opt->sk) {
+    free2double(opt->sk);
+  }
+  if (opt->yk) {
+    free2double(opt->yk);
+  }
+  if (opt->u) {
+    free2double(opt->u);
+  }
+  free1double(opt->ud);
+  free1double(opt->uz);
+  free1(opt->free_var);
+  free1(opt->breaks);
   memset(opt, 0, sizeof(*opt));
 }
 
@@ -172,97 +532,11 @@ const char *optim_method_name(int method)
       return "Nonlinear CG";
     case OPTIM_METHOD_LBFGS:
     default:
-      return "L-BFGS";
+      return "L-BFGS-B";
   }
 }
 
-void lbfgs_save(int n, const float *x, const float *g, float **sk, float **yk, optim_t *opt)
-{
-  int i;
-
-  if (opt->kpair < opt->npair) {
-    memcpy(sk[opt->kpair], x, n * sizeof(float));
-    memcpy(yk[opt->kpair], g, n * sizeof(float));
-    opt->kpair += 1;
-    return;
-  }
-
-  for (i = 0; i < opt->npair - 1; ++i) {
-    memcpy(sk[i], sk[i + 1], n * sizeof(float));
-    memcpy(yk[i], yk[i + 1], n * sizeof(float));
-  }
-  memcpy(sk[opt->npair - 1], x, n * sizeof(float));
-  memcpy(yk[opt->npair - 1], g, n * sizeof(float));
-}
-
-void lbfgs_update(int n, const float *x, const float *g, float **sk, float **yk, optim_t *opt)
-{
-  int i;
-  int j = opt->kpair - 1;
-
-  for (i = 0; i < n; ++i) {
-    sk[j][i] = x[i] - sk[j][i];
-    yk[j][i] = g[i] - yk[j][i];
-  }
-
-  if (!lbfgs_pair_is_usable(n, sk[j], yk[j])) {
-    if (opt->verb) {
-      printf("Discarding L-BFGS pair with nonpositive curvature.\n");
-    }
-    opt->kpair -= 1;
-  }
-}
-
-void lbfgs_descent(int n, const float *g, float *d, float **sk, float **yk, optim_t *opt)
-{
-  int i, j;
-  float sy, yy, beta, gamma;
-
-  if (opt->kpair <= 0) {
-    flipsign(n, g, d);
-    return;
-  }
-
-  sy = dotprod(n, sk[opt->kpair - 1], yk[opt->kpair - 1]);
-  yy = dotprod(n, yk[opt->kpair - 1], yk[opt->kpair - 1]);
-  if (sy <= 1e-12f || yy <= 1e-12f) {
-    flipsign(n, g, d);
-    return;
-  }
-
-  memcpy(opt->q, g, n * sizeof(float));
-  for (i = opt->kpair - 1; i >= 0; --i) {
-    sy = dotprod(n, yk[i], sk[i]);
-    if (sy <= 1e-12f) {
-      flipsign(n, g, d);
-      return;
-    }
-    opt->rho[i] = 1.0f / sy;
-    opt->alp[i] = opt->rho[i] * dotprod(n, sk[i], opt->q);
-    for (j = 0; j < n; ++j) {
-      opt->q[j] -= opt->alp[i] * yk[i][j];
-    }
-  }
-
-  gamma = dotprod(n, sk[opt->kpair - 1], yk[opt->kpair - 1]) /
-          dotprod(n, yk[opt->kpair - 1], yk[opt->kpair - 1]);
-  for (j = 0; j < n; ++j) {
-    d[j] = gamma * opt->q[j];
-  }
-
-  for (i = 0; i < opt->kpair; ++i) {
-    beta = opt->rho[i] * dotprod(n, yk[i], d);
-    for (j = 0; j < n; ++j) {
-      d[j] += (opt->alp[i] - beta) * sk[i][j];
-    }
-  }
-
-  for (j = 0; j < n; ++j) {
-    d[j] = -d[j];
-  }
-}
-
-void boundx(float *x, int n, const float *xmin, const float *xmax)
+void boundx(double *x, int n, const double *xmin, const double *xmax)
 {
   int i;
   for (i = 0; i < n; ++i) {
@@ -275,79 +549,126 @@ void boundx(float *x, int n, const float *xmin, const float *xmax)
   }
 }
 
-void line_search(int n, float *x, float *g, float *d, optim_fg fg, optim_t *opt)
+/* Strong-Wolfe line search by bracketing and bisection. A feasible endpoint
+   satisfying Armijo is also accepted when a bound prevents the Wolfe test. */
+void line_search(int n, double *x, double *g, double *d, optim_fg fg, optim_t *opt)
 {
-  int i;
-  float alpha_lo = 0.0f;
-  float alpha_hi = FLT_MAX;
-  float step = (opt->alpha > 0.0f) ? opt->alpha : opt->alpha0;
-  float fcost = opt->fk;
-  float gxd0 = dotprod(n, g, d);
-  float armijo_rhs;
-  float gxd;
+  int i, trial, changed, valid, bracketed = 0;
+  double slope0, max_step = INFINITY;
+  double a, prev_a = 0.0, prev_f = opt->fk;
+  double low = 0.0, high = 0.0, flow = opt->fk;
+  double fa, slope, armijo;
 
-  memcpy(opt->trial_x, x, n * sizeof(float));
-  memcpy(opt->trial_g, g, n * sizeof(float));
-
-  if (gxd0 >= 0.0f) {
+  opt->ls_fail = 1;
+  opt->ils = 0;
+  project_direction(n, x, opt->xmin, opt->xmax, d);
+  slope0 = dotprod(n, g, d);
+  if (!(slope0 < 0.0) || !isfinite(slope0)) {
     if (opt->verb) {
       printf("Search direction is not descent. Falling back to steepest descent.\n");
     }
     flipsign(n, g, d);
-    gxd0 = dotprod(n, g, d);
-  }
-
-  opt->ls_fail = 1;
-  for (opt->ils = 0; opt->ils < opt->nls; ++opt->ils) {
-    for (i = 0; i < n; ++i) {
-      opt->trial_x[i] = x[i] + step * d[i];
-    }
-    if (opt->bound) {
-      boundx(opt->trial_x, n, opt->xmin, opt->xmax);
-    }
-
-    fcost = fg(opt->trial_x, opt->trial_g);
-    opt->igrad += 1;
-    gxd = dotprod(n, opt->trial_g, d);
-    armijo_rhs = opt->fk + opt->c1 * step * gxd0;
-
-    if (fcost > armijo_rhs) {
-      alpha_hi = step;
-      step = 0.5f * (alpha_lo + alpha_hi);
-    } else if (gxd < opt->c2 * gxd0) {
-      alpha_lo = step;
-      step = (alpha_hi < FLT_MAX) ? 0.5f * (alpha_lo + alpha_hi) : 10.0f * alpha_lo;
-    } else {
-      opt->ls_fail = 0;
-      break;
-    }
-
-    if (step <= 0.0f || !isfinite(step)) {
-      break;
+    project_direction(n, x, opt->xmin, opt->xmax, d);
+    slope0 = dotprod(n, g, d);
+    if (!(slope0 < 0.0) || !isfinite(slope0)) {
+      return;
     }
   }
 
-  if (!opt->ls_fail) {
-    opt->alpha = step;
-    opt->fk = fcost;
-    memcpy(x, opt->trial_x, n * sizeof(float));
-    memcpy(g, opt->trial_g, n * sizeof(float));
+  for (i = 0; i < n; ++i) {
+    if (d[i] > 0.0) {
+      max_step = fmin(max_step, (opt->xmax[i] - x[i]) / d[i]);
+    }
+    if (d[i] < 0.0) {
+      max_step = fmin(max_step, (opt->xmin[i] - x[i]) / d[i]);
+    }
+  }
+  if (!(max_step > 0.0)) {
     return;
   }
 
-  opt->alpha = opt->alpha0;
+  a = fmin((opt->alpha0 > 0.0) ? opt->alpha0 : 1.0, max_step);
+  for (trial = 0; trial < opt->nls; ++trial) {
+    changed = 0;
+    for (i = 0; i < n; ++i) {
+      opt->trial_x[i] = bound_value(opt, i, x[i] + a * d[i]);
+      if (opt->trial_x[i] != x[i]) {
+        changed = 1;
+      }
+    }
+    if (!changed) {
+      return;
+    }
+
+    fa = fg(opt->trial_x, opt->trial_g);
+    opt->igrad += 1;
+    valid = isfinite(fa);
+    for (i = 0; valid && i < n; ++i) {
+      valid = isfinite(opt->trial_g[i]);
+    }
+    slope = valid ? dotprod(n, opt->trial_g, d) : NAN;
+    armijo = valid && fa <= opt->fk + opt->c1 * a * slope0;
+
+    if (armijo && (fabs(slope) <= -opt->c2 * slope0 ||
+                   (a == max_step && slope < 0.0))) {
+      opt->alpha = a;
+      opt->fk = fa;
+      opt->ils = trial;
+      opt->ls_fail = 0;
+      memcpy(x, opt->trial_x, n * sizeof(double));
+      memcpy(g, opt->trial_g, n * sizeof(double));
+      return;
+    }
+
+    if (!bracketed) {
+      if (!armijo || (trial > 0 && fa >= prev_f)) {
+        low = prev_a;
+        flow = prev_f;
+        high = a;
+        bracketed = 1;
+      } else if (slope >= 0.0) {
+        low = a;
+        flow = fa;
+        high = prev_a;
+        bracketed = 1;
+      } else {
+        prev_a = a;
+        prev_f = fa;
+        a = fmin(2.0 * a, max_step);
+        if (!isfinite(a) || a == prev_a) {
+          return;
+        }
+        continue;
+      }
+    } else {
+      if (!armijo || fa >= flow) {
+        high = a;
+      } else {
+        if (slope * (high - low) >= 0.0) {
+          high = low;
+        }
+        low = a;
+        flow = fa;
+      }
+    }
+
+    a = low + 0.5 * (high - low);
+    if (a == low || a == high) {
+      return;
+    }
+  }
 }
 
-void cg_solve(int n, const float *x, const float *g, float *d, optim_Hv Hv, optim_t *opt)
+void cg_solve(int n, const double *x, const double *g, double *d, optim_Hv Hv, optim_t *opt)
 {
   int i, k;
-  float rsold = 0.0f, rsnew = 0.0f, rs0, pAp, alpha, beta;
-  float tol = 1e-3f;
-  float *r = opt->trial_g;
-  float *p = opt->trial_x;
-  float *Ap = opt->q;
+  double rsold = 0.0, rsnew = 0.0, rs0, pAp, alpha, beta;
+  double tol = 1e-3;
+  double *r = opt->trial_g;
+  double *p = opt->trial_x;
+  double *Ap = opt->q;
 
-  memset(d, 0, n * sizeof(float));
+  memset(d, 0, n * sizeof(double));
   for (i = 0; i < n; ++i) {
     r[i] = -g[i];
     p[i] = r[i];
@@ -355,7 +676,7 @@ void cg_solve(int n, const float *x, const float *g, float *d, optim_Hv Hv, opti
   }
 
   rs0 = rsold;
-  if (rs0 <= 0.0f) {
+  if (rs0 <= 0.0) {
     flipsign(n, g, d);
     return;
   }
@@ -363,13 +684,13 @@ void cg_solve(int n, const float *x, const float *g, float *d, optim_Hv Hv, opti
   for (k = 0; k < opt->ncg; ++k) {
     Hv(x, p, Ap);
     pAp = dotprod(n, p, Ap);
-    if (pAp <= 1e-12f) {
+    if (pAp <= 1e-12) {
       flipsign(n, g, d);
       return;
     }
 
     alpha = rsold / pAp;
-    rsnew = 0.0f;
+    rsnew = 0.0;
     for (i = 0; i < n; ++i) {
       d[i] += alpha * p[i];
       r[i] -= alpha * Ap[i];
@@ -394,6 +715,7 @@ void cg_solve(int n, const float *x, const float *g, float *d, optim_Hv Hv, opti
 int optim_run(optim_t *opt, optim_fg fg, optim_Hv Hv)
 {
   FILE *fp = NULL;
+  double f_old, scale;
 
   if (!opt || !fg || !opt->x || !opt->g || !opt->d) {
     return OPTIM_STATUS_LINE_SEARCH_FAILED;
@@ -403,15 +725,18 @@ int optim_run(optim_t *opt, optim_fg fg, optim_Hv Hv)
   opt->iter = 0;
   opt->ils = 0;
   opt->kpair = 0;
+  opt->rank = 0;
+  opt->theta = 1.0;
   opt->ls_fail = 0;
   opt->status = OPTIM_STATUS_RUNNING;
-  opt->alpha = (opt->alpha0 > 0.0f) ? opt->alpha0 : 1.0f;
+  opt->alpha = (opt->alpha0 > 0.0) ? opt->alpha0 : 1.0;
 
+  boundx(opt->x, opt->n, opt->xmin, opt->xmax);
   opt->f0 = fg(opt->x, opt->g);
   opt->fk = opt->f0;
   opt->igrad = 1;
-  opt->g0_norm = l2norm(opt->n, opt->g);
-  opt->gk_norm = opt->g0_norm;
+  opt->gk_norm = l2norm(opt->n, opt->g);
+  opt->pg_norm = projected_norm(opt);
 
   optim_print_header(opt);
   if (opt->verb) {
@@ -423,30 +748,52 @@ int optim_run(optim_t *opt, optim_fg fg, optim_Hv Hv)
               "iter", "fk", "fk/f0", "||gk||", "alpha", "nls", "ngrad");
       fprintf(fp, "================================================================================\n");
     }
+    printf("iteration=%d fk=%g ||g||=%g\n", opt->iter, opt->fk, opt->gk_norm);
+    optim_log_iteration(fp, opt);
   }
 
-  for (opt->iter = 0; opt->iter < opt->niter; ++opt->iter) {
+  while (1) {
+    if (opt->pg_norm <= opt->gtol) {
+      opt->status = OPTIM_STATUS_CONVERGED;
+      break;
+    }
+    if (opt->iter >= opt->niter) {
+      opt->status = OPTIM_STATUS_MAX_ITER;
+      break;
+    }
+
+    f_old = opt->fk;
+    optim_choose_direction(opt, Hv);
+    line_search(opt->n, opt->x, opt->g, opt->d, fg, opt);
+    if (opt->ls_fail && opt->method == OPTIM_METHOD_LBFGS && opt->kpair > 0) {
+      opt->kpair = 0;
+      if (opt->verb) {
+        printf("Line search failed. Restarting L-BFGS with identity Hessian.\n");
+      }
+      optim_choose_direction(opt, Hv);
+      line_search(opt->n, opt->x, opt->g, opt->d, fg, opt);
+    }
+    if (opt->ls_fail) {
+      opt->status = OPTIM_STATUS_LINE_SEARCH_FAILED;
+      break;
+    }
+    if (opt->method == OPTIM_METHOD_LBFGS) {
+      lbfgs_append_pair(opt);
+    }
+
+    opt->iter += 1;
     opt->gk_norm = l2norm(opt->n, opt->g);
+    opt->pg_norm = projected_norm(opt);
     if (opt->verb) {
       printf("iteration=%d fk=%g ||g||=%g\n", opt->iter, opt->fk, opt->gk_norm);
       optim_log_iteration(fp, opt);
     }
 
-    if (opt->gk_norm <= opt->tol * MAX(1.0f, opt->g0_norm)) {
+    scale = MAX(1.0, MAX(fabs(f_old), fabs(opt->fk)));
+    if ((f_old - opt->fk) / scale <= opt->ftol) {
       opt->status = OPTIM_STATUS_CONVERGED;
       break;
     }
-
-    optim_choose_direction(opt, Hv);
-    line_search(opt->n, opt->x, opt->g, opt->d, fg, opt);
-    if (opt->ls_fail) {
-      opt->status = OPTIM_STATUS_LINE_SEARCH_FAILED;
-      break;
-    }
-  }
-
-  if (opt->status == OPTIM_STATUS_RUNNING) {
-    opt->status = (opt->iter >= opt->niter) ? OPTIM_STATUS_MAX_ITER : OPTIM_STATUS_CONVERGED;
   }
 
   if (fp) {
